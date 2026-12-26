@@ -1,0 +1,34 @@
+name: HF Manga Bucket Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      atsu_ids:
+        description: "Comma-separated Atsu.moe manga IDs"
+        required: true
+        type: string
+      max_chapters:
+        description: "Max chapters per manga (0 = all)"
+        required: false
+        default: "0"
+        type: string
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -q -U curl_cffi huggingface_hub hf_xet
+      - name: Run Atsu -> HF Bucket Sync
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_BUCKET: ${{ secrets.HF_BUCKET }}
+          HF_CALLBACK_URL: ${{ secrets.HF_CALLBACK_URL }}
+          HF_CALLBACK_SECRET: ${{ secrets.HF_CALLBACK_SECRET }}
+          ATSU_IDS: ${{ inputs.atsu_ids }}
+          MAX_CHAPTERS: ${{ inputs.max_chapters }}
+        run: python hf_manga_worker.py
