@@ -1,3 +1,4 @@
+import base64
 import os, sys, json, time, tempfile, shutil, urllib.request
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,7 @@ ATSU_IDS = [x.strip() for x in os.environ.get("ATSU_IDS", "").split(",") if x.st
 MAX_CHAPTERS = int(os.environ.get("MAX_CHAPTERS", "0") or "0")
 CB_URL = os.environ.get("HF_CALLBACK_URL", "")
 CB_SECRET = os.environ.get("HF_CALLBACK_SECRET", "")
+VPS_BASE = CB_URL.split("/api/hf/")[0] if "/api/hf/" in CB_URL else ""
 
 api = HfApi(token=HF_TOKEN)
 
@@ -30,6 +32,31 @@ def post_cb(payload):
         except Exception as e:
             print(f"[CB Warn attempt {attempt+1}] {e}")
             time.sleep(2 * (attempt + 1))
+
+def fetch_manifest(atsu_id):
+    if not VPS_BASE:
+        return None
+    try:
+        req = urllib.request.Request(f"{VPS_BASE}/api/hf/manifest/{atsu_id}", headers={
+            "x-hf-secret": CB_SECRET,
+            "User-Agent": "hf-manga-worker"
+        })
+        with urllib.request.urlopen(req, timeout=25) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+def delete_manifest(atsu_id):
+    if not VPS_BASE:
+        return
+    try:
+        req = urllib.request.Request(f"{VPS_BASE}/api/hf/manifest/{atsu_id}", method="DELETE", headers={
+            "x-hf-secret": CB_SECRET,
+            "User-Agent": "hf-manga-worker"
+        })
+        urllib.request.urlopen(req, timeout=15).read()
+    except Exception:
+        pass
 
 def get_json(sess, url):
     for attempt in range(3):
@@ -85,14 +112,22 @@ def get_existing_chapters(atsu_id):
 
 def sync_manga(atsu_id):
     sess = c_requests.Session(impersonate="chrome")
-    page_data = get_json(sess, f"{BASE_URL}/api/manga/page?id={atsu_id}")
-    m = page_data.get("mangaPage")
-    if not m:
-        return
+    manifest = fetch_manifest(atsu_id)
+    if manifest and manifest.get("mangaPage"):
+        m = manifest["mangaPage"]
+        raw_chs = manifest.get("chapters") or []
+        chapter_pages_map = manifest.get("chapterPages") or {}
+        print(f"[{atsu_id}] Using pre-fetched VPS manifest ({len(raw_chs)} chapters)")
+    else:
+        page_data = get_json(sess, f"{BASE_URL}/api/manga/page?id={atsu_id}")
+        m = page_data.get("mangaPage")
+        if not m:
+            return
+        ch_data = get_json(sess, f"{BASE_URL}/api/manga/allChapters?mangaId={atsu_id}")
+        raw_chs = ch_data.get("chapters") or []
+        chapter_pages_map = {}
 
     title = m.get("englishTitle") or m.get("title") or atsu_id
-    ch_data = get_json(sess, f"{BASE_URL}/api/manga/allChapters?mangaId={atsu_id}")
-    raw_chs = ch_data.get("chapters") or []
     by_num = {}
     for c in raw_chs:
         num = str(c.get("number") if c.get("number") is not None else c.get("index", "0"))
@@ -114,7 +149,13 @@ def sync_manga(atsu_id):
         banner_hf = None
         batch_files = []
 
-        if cover_url:
+        if manifest and manifest.get("coverB64"):
+            cp = os.path.join(work_dir, "cover.jpg")
+            with open(cp, "wb") as f:
+                f.write(base64.b64decode(manifest["coverB64"]))
+            cover_hf = f"manga/{atsu_id}/cover.jpg"
+            batch_files.append((cp, cover_hf))
+        elif cover_url:
             try:
                 cp = os.path.join(work_dir, "cover.jpg")
                 download_file(cover_url, cp)
@@ -122,7 +163,14 @@ def sync_manga(atsu_id):
                 batch_files.append((cp, cover_hf))
             except Exception:
                 pass
-        if banner_url:
+
+        if manifest and manifest.get("bannerB64"):
+            bp = os.path.join(work_dir, "banner.jpg")
+            with open(bp, "wb") as f:
+                f.write(base64.b64decode(manifest["bannerB64"]))
+            banner_hf = f"manga/{atsu_id}/banner.jpg"
+            batch_files.append((bp, banner_hf))
+        elif banner_url:
             try:
                 bp = os.path.join(work_dir, "banner.jpg")
                 download_file(banner_url, bp)
@@ -164,6 +212,8 @@ def sync_manga(atsu_id):
         post_cb({"manga": manga_payload})
 
         if not pending:
+            if manifest:
+                delete_manifest(atsu_id)
             return
 
         meta_path = os.path.join(work_dir, "metadata.json")
@@ -175,9 +225,13 @@ def sync_manga(atsu_id):
         for idx, ch in enumerate(pending):
             ch_id = ch["id"]
             num = str(ch.get("number") if ch.get("number") is not None else ch.get("index", "0"))
-            rd = get_json(sess, f"{BASE_URL}/api/read/chapter?mangaId={atsu_id}&chapterId={ch_id}")
-            pages = rd.get("readChapter", {}).get("pages") or []
-            if not pages:
+            if ch_id in chapter_pages_map and chapter_pages_map[ch_id]:
+                page_imgs = chapter_pages_map[ch_id]
+            else:
+                rd = get_json(sess, f"{BASE_URL}/api/read/chapter?mangaId={atsu_id}&chapterId={ch_id}")
+                page_imgs = [str(p.get("image") or "") for p in (rd.get("readChapter", {}).get("pages") or []) if p.get("image")]
+
+            if not page_imgs:
                 continue
 
             ch_dir = os.path.join(work_dir, f"ch_{num}")
@@ -185,8 +239,7 @@ def sync_manga(atsu_id):
             tasks = []
             remote_pages = []
             with ThreadPoolExecutor(max_workers=24) as ex:
-                for p_idx, p in enumerate(pages, 1):
-                    img_path = str(p.get("image") or "")
+                for p_idx, img_path in enumerate(page_imgs, 1):
                     full_url = img_path if img_path.startswith("http") else f"{CDN_URL}{"" if img_path.startswith("/") else "/"}{img_path}"
                     ext = os.path.splitext(full_url.split("?")[0])[1] or ".avif"
                     fname = f"page_{p_idx:03d}{ext}"
@@ -218,6 +271,8 @@ def sync_manga(atsu_id):
                 print(f"  [Committed+DB] {title} ({len(pending_cb)} ch)")
                 batch_files = []
                 pending_cb = []
+        if manifest:
+            delete_manifest(atsu_id)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
